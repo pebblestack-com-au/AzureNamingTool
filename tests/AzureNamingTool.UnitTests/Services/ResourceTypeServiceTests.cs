@@ -48,7 +48,7 @@ public class ResourceTypeServiceTests
         var returnedItems = result.ResponseObject as List<ResourceType>;
         returnedItems.Should().NotBeNull();
         returnedItems!.Should().HaveCount(2);
-        returnedItems.All(x => x.Enabled).Should().BeTrue();
+        returnedItems!.All(x => x.Enabled).Should().BeTrue();
     }
 
     [Fact]
@@ -105,5 +105,152 @@ public class ResourceTypeServiceTests
         // Assert
         result.Success.Should().BeFalse();
         _mockAdminLogService.Verify(s => s.PostItemAsync(It.Is<AdminLogMessage>(m => m.Title == "ERROR")), Times.Once);
+    }
+
+    [Fact]
+    public async Task PostItemAsync_ShouldAssignCorrectId_WhenItemsHaveBeenDeleted()
+    {
+        // Arrange - Simulate scenario where IDs 1, 2, 3 exist and ID 2 was deleted
+        var existingItems = new List<ResourceType>
+        {
+            new ResourceType { Id = 1, Resource = "Virtual Machine", ShortName = "vm", Enabled = true },
+            new ResourceType { Id = 3, Resource = "Storage Account", ShortName = "st", Enabled = true }
+        };
+
+        var newItem = new ResourceType
+        {
+            Id = 0,
+            Resource = "App Service",
+            ShortName = "app"
+        };
+
+        List<ResourceType>? savedItems = null;
+        _mockRepository.Setup(r => r.GetAllAsync()).ReturnsAsync(existingItems);
+        _mockRepository.Setup(r => r.SaveAllAsync(It.IsAny<IEnumerable<ResourceType>>()))
+            .Callback<IEnumerable<ResourceType>>(items => savedItems = items.ToList())
+            .Returns(Task.CompletedTask);
+
+        // Act
+        var result = await _service.PostItemAsync(newItem);
+
+        // Assert
+        result.Success.Should().BeTrue();
+        savedItems.Should().NotBeNull();
+        var addedItem = savedItems!.FirstOrDefault(x => x.Resource == "App Service");
+        addedItem.Should().NotBeNull();
+        addedItem!.Id.Should().Be(4, "because ID should be Max(existing IDs) + 1, not Count + 1");
+        addedItem.Id.Should().NotBe(3, "to avoid collision with existing item");
+    }
+
+    [Fact]
+    public async Task PostItemAsync_ShouldAssignId1_WhenNoItemsExist()
+    {
+        // Arrange
+        var emptyList = new List<ResourceType>();
+        var newItem = new ResourceType
+        {
+            Id = 0,
+            Resource = "FirstResource",
+            ShortName = "first"
+        };
+
+        List<ResourceType>? savedItems = null;
+        _mockRepository.Setup(r => r.GetAllAsync()).ReturnsAsync(emptyList);
+        _mockRepository.Setup(r => r.SaveAllAsync(It.IsAny<IEnumerable<ResourceType>>()))
+            .Callback<IEnumerable<ResourceType>>(items => savedItems = items.ToList())
+            .Returns(Task.CompletedTask);
+
+        // Act
+        var result = await _service.PostItemAsync(newItem);
+
+        // Assert
+        result.Success.Should().BeTrue();
+        savedItems.Should().NotBeNull();
+        savedItems!.Should().HaveCount(1);
+        savedItems![0].Id.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task UpdateTypeComponentsAsync_ShouldSaveAllResourceTypesOnce()
+    {
+        var resourceTypes = new List<ResourceType>
+        {
+            new() { Id = 1, Resource = "Type1", Optional = "", Exclude = "" },
+            new() { Id = 2, Resource = "Type2", Optional = "ResourceOrg", Exclude = "" }
+        };
+        _mockCoordinator
+            .Setup(coordinator => coordinator.GetComponentForTypeValidationAsync(7))
+            .ReturnsAsync(new ServiceResponse
+            {
+                Success = true,
+                ResponseObject = new ResourceComponent { Id = 7, Name = "ResourceUnitDept" }
+            });
+        _mockRepository.Setup(repository => repository.GetAllAsync()).ReturnsAsync(resourceTypes);
+        _mockRepository
+            .Setup(repository => repository.SaveAllAsync(It.IsAny<IEnumerable<ResourceType>>()))
+            .Returns(Task.CompletedTask);
+
+        var result = await _service.UpdateTypeComponentsAsync("optional-add", 7);
+
+        result.Success.Should().BeTrue();
+        resourceTypes.Select(type => type.Optional).Should().Equal("UnitDept", "ResourceOrg,UnitDept");
+        _mockRepository.Verify(
+            repository => repository.SaveAllAsync(It.Is<IEnumerable<ResourceType>>(items => items.Count() == 2)),
+            Times.Once);
+    }
+
+    [Fact]
+    public async Task UpdateTypeComponentsAsync_ShouldPreserveExistingExcludeValues()
+    {
+        var resourceTypes = new List<ResourceType>
+        {
+            new() { Id = 1, Resource = "Type1", Optional = "", Exclude = "" },
+            new() { Id = 2, Resource = "Type2", Optional = "", Exclude = "ResourceOrg" }
+        };
+        _mockCoordinator
+            .Setup(coordinator => coordinator.GetComponentForTypeValidationAsync(7))
+            .ReturnsAsync(new ServiceResponse
+            {
+                Success = true,
+                ResponseObject = new ResourceComponent { Id = 7, Name = "ResourceUnitDept" }
+            });
+        _mockRepository.Setup(repository => repository.GetAllAsync()).ReturnsAsync(resourceTypes);
+        _mockRepository
+            .Setup(repository => repository.SaveAllAsync(It.IsAny<IEnumerable<ResourceType>>()))
+            .Returns(Task.CompletedTask);
+
+        var result = await _service.UpdateTypeComponentsAsync("exclude-add", 7);
+
+        result.Success.Should().BeTrue();
+        resourceTypes.Select(type => type.Exclude).Should().Equal("UnitDept", "ResourceOrg,UnitDept");
+        _mockRepository.Verify(
+            repository => repository.SaveAllAsync(It.Is<IEnumerable<ResourceType>>(items => items.Count() == 2)),
+            Times.Once);
+    }
+
+    [Fact]
+    public async Task UpdateTypeComponentsAsync_ShouldNotSave_WhenResourceTypesAreAlreadyCurrent()
+    {
+        var resourceTypes = new List<ResourceType>
+        {
+            new() { Id = 1, Resource = "Type1", Optional = "UnitDept", Exclude = "" },
+            new() { Id = 2, Resource = "Type2", Optional = "ResourceOrg,UnitDept", Exclude = "" }
+        };
+        _mockCoordinator
+            .Setup(coordinator => coordinator.GetComponentForTypeValidationAsync(7))
+            .ReturnsAsync(new ServiceResponse
+            {
+                Success = true,
+                ResponseObject = new ResourceComponent { Id = 7, Name = "ResourceUnitDept" }
+            });
+        _mockRepository.Setup(repository => repository.GetAllAsync()).ReturnsAsync(resourceTypes);
+
+        var result = await _service.UpdateTypeComponentsAsync("optional-add", 7);
+
+        result.Success.Should().BeTrue();
+        ((string)result.ResponseObject!).Should().Be("Resource Types already up to date.");
+        _mockRepository.Verify(
+            repository => repository.SaveAllAsync(It.IsAny<IEnumerable<ResourceType>>()),
+            Times.Never);
     }
 }
